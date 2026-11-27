@@ -36,6 +36,12 @@ impl Default for Prefs {
     }
 }
 
+/// the adjutant's codex thread, so the conversation survives a daemon restart
+#[derive(Serialize, Deserialize)]
+pub struct AdjutantRec {
+    pub thread_id: String,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum Rec {
@@ -45,6 +51,8 @@ pub enum Rec {
     Capture(CaptureNote),
     Event(Event),
     Prefs(Prefs),
+    Chat(ChatMsg),
+    Adjutant(AdjutantRec),
 }
 
 /// self-contained snapshot of a destroyed base, appended to the archive file
@@ -96,6 +104,8 @@ pub fn load(path: &str) -> Option<(World, Vec<f64>, Prefs)> {
             Ok(Rec::Capture(c)) => world.captures.push(c),
             Ok(Rec::Event(e)) => world.events.push(e),
             Ok(Rec::Prefs(p)) => prefs = p,
+            Ok(Rec::Chat(m)) => world.chat.push(m),
+            Ok(Rec::Adjutant(a)) => world.adjutant_thread = Some(a.thread_id),
             Err(e) => eprintln!("{}:{}: skipping bad record: {}", path, ln + 1, e),
         }
     }
@@ -128,6 +138,14 @@ pub fn save(path: &str, world: &World, rt: &[Rt], prefs: &Prefs) -> std::io::Res
     }
     for e in &world.events {
         out.push_str(&serde_json::to_string(&Rec::Event(e.clone()))?);
+        out.push('\n');
+    }
+    if let Some(id) = &world.adjutant_thread {
+        out.push_str(&serde_json::to_string(&Rec::Adjutant(AdjutantRec { thread_id: id.clone() }))?);
+        out.push('\n');
+    }
+    for m in &world.chat {
+        out.push_str(&serde_json::to_string(&Rec::Chat(m.clone()))?);
         out.push('\n');
     }
     // write-then-rename so a crash mid-write can't corrupt the space file

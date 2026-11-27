@@ -46,6 +46,10 @@ pub enum Req {
     Dispatch { i: usize, at: Target, cont: bool },
     Halt { i: usize, agent: String },
     Visit { i: usize },
+    /// say something to the adjutant
+    Chat { text: String },
+    ChatHalt,
+    ChatClear,
 }
 
 impl Req {
@@ -159,6 +163,9 @@ impl Req {
             Req::Dispatch { i, at, cont } => format!("/{}?i={}&{}", if *cont { "continue" } else { "dispatch" }, i, target(*at)),
             Req::Halt { i, agent } => format!("/halt?i={}&agent={}", i, urlencode(agent)),
             Req::Visit { i } => format!("/visit?i={}", i),
+            Req::Chat { text } => format!("/chat?s={}", urlencode(text)),
+            Req::ChatHalt => "/chat_halt".into(),
+            Req::ChatClear => "/chat_clear".into(),
         }
     }
 }

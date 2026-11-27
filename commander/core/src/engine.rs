@@ -14,7 +14,7 @@
 use crate::model::*;
 use crate::proto::*;
 use crate::store::{self, Prefs};
-use crate::{codex, wasm, worker};
+use crate::{adjutant, codex, wasm, worker};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -23,6 +23,8 @@ const MAX_DELTA: usize = 200;
 const MAX_NOTICES: usize = 64;
 /// events kept in a snapshot (the file keeps them all)
 const SNAPSHOT_EVENTS: usize = 600;
+/// chat lines kept in a snapshot (the file keeps them all)
+const SNAPSHOT_CHAT: usize = 200;
 
 pub struct Engine {
     pub world: World,
@@ -44,6 +46,10 @@ pub struct Engine {
     notice_seq: u64,
     next_id: u64,
     quit: bool,
+    /// the adjutant's running turn has produced an answer or finished cleanly
+    adj_answered: bool,
+    /// the commander halted the running turn (the thread stays usable)
+    adj_halted: bool,
 }
 
 impl Engine {
@@ -101,6 +107,8 @@ impl Engine {
             notice_seq: 0,
             next_id,
             quit: false,
+            adj_answered: false,
+            adj_halted: false,
         }
     }
 
@@ -153,6 +161,9 @@ impl Engine {
         if world.events.len() > SNAPSHOT_EVENTS {
             world.events.drain(..world.events.len() - SNAPSHOT_EVENTS);
         }
+        if world.chat.len() > SNAPSHOT_CHAT {
+            world.chat.drain(..world.chat.len() - SNAPSHOT_CHAT);
+        }
         Snapshot {
             version,
             world,
@@ -167,6 +178,7 @@ impl Engine {
             running: self.workers.running_keys(),
             codex: self.last_codex.clone(),
             notices: self.notices.iter().cloned().collect(),
+            adjutant_busy: self.workers.running(adjutant::PROJ, adjutant::AGENT),
             space_path: self.space_path.clone(),
             archive_path: store::archive_path(&self.space_path),
         }
@@ -868,6 +880,98 @@ impl Engine {
         Ok(())
     }
 
+    // ---------- adjutant (chat) ----------
+    fn chat_line(&mut self, from: ChatFrom, text: &str) {
+        let ts = self.clock();
+        self.world.chat.push(ChatMsg { ts, from, text: text.trim().to_string() });
+        self.touch();
+    }
+
+    /// the commander says something: resume the adjutant's thread (or start one)
+    fn chat(&mut self, text: &str) -> Result<(), String> {
+        if self.workers.running(adjutant::PROJ, adjutant::AGENT) {
+            return Err("the adjutant is still answering — wait, or halt it".into());
+        }
+        let cwd = std::env::current_dir().map_err(|e| format!("daemon cwd: {}", e))?.display().to_string();
+        let resume = self.world.adjutant_thread.clone();
+        let job = worker::Job {
+            proj: adjutant::PROJ.into(),
+            agent: adjutant::AGENT.into(),
+            cwd,
+            sandbox: "read-only".into(),
+            model: None,
+            effort: None,
+            prompt: adjutant::prompt(&self.world, &self.clock(), text, resume.is_none()),
+            resume,
+        };
+        self.workers.start(job)?;
+        self.adj_answered = false;
+        self.adj_halted = false;
+        self.chat_line(ChatFrom::Commander, text);
+        Ok(())
+    }
+
+    /// run one of the adjutant's ACTION commands and log the outcome in the chat
+    fn adjutant_act(&mut self, line: &str) {
+        let (path, query) = line.split_once('?').unwrap_or((line, ""));
+        let res = adjutant::allowed(path, query)
+            .and_then(|_| parse(path, query).map_err(|e| e.to_string()))
+            .and_then(|cmd| {
+                let v = self.handle(cmd);
+                match v.get("err").and_then(|e| e.as_str()) {
+                    Some(e) => Err(e.to_string()),
+                    None => Ok(()),
+                }
+            });
+        match res {
+            Ok(()) => self.chat_line(ChatFrom::System, &format!("✓ {}", line)),
+            Err(e) => self.chat_line(ChatFrom::System, &format!("✗ {} — {}", line, e)),
+        }
+    }
+
+    fn adjutant_out(&mut self, out: worker::Out) {
+        use worker::Out;
+        match out {
+            Out::Started { thread_id, .. } => {
+                self.world.adjutant_thread = Some(thread_id);
+                self.touch();
+            }
+            Out::Msg { text, .. } => {
+                let (say, acts) = adjutant::actions(&text);
+                if !say.is_empty() || !acts.is_empty() {
+                    self.adj_answered = true;
+                }
+                if !say.is_empty() {
+                    self.chat_line(ChatFrom::Adjutant, &say);
+                }
+                for a in acts {
+                    self.adjutant_act(&a);
+                }
+            }
+            Out::Error { text, .. } => self.chat_line(ChatFrom::System, &format!("✗ {}", text)),
+            Out::Turn { .. } => {
+                self.adj_answered = true;
+                self.changed = true;
+            }
+            Out::Exited { code, stderr_tail, .. } => {
+                if self.adj_answered {
+                    // answered (or the conversation was cleared): nothing to add
+                } else if self.adj_halted {
+                    self.chat_line(ChatFrom::System, "halted by commander");
+                } else {
+                    // no answer and no clean finish: halted, or the thread could not be
+                    // resumed. the next message starts a fresh conversation.
+                    let last = stderr_tail.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+                    let why = if last.is_empty() { format!("exit code {:?}", code) } else { last.chars().take(160).collect() };
+                    self.chat_line(ChatFrom::System, &format!("adjutant stopped without an answer ({}) — the next message starts a fresh conversation", why));
+                    self.world.adjutant_thread = None;
+                }
+                self.changed = true;
+            }
+            Out::Cmd { .. } | Out::Files { .. } | Out::Eof { .. } => {}
+        }
+    }
+
     fn halt(&mut self, pi: usize, aid: &str) -> bool {
         let Some(name) = self.world.projects.get(pi).map(|p| p.name.clone()) else { return false };
         let ok = self.workers.halt(&name, aid);
@@ -887,6 +991,10 @@ impl Engine {
     fn worker_pump(&mut self) {
         use worker::{verdict, Out, Verdict};
         for out in self.workers.drain() {
+            if out.proj() == adjutant::PROJ {
+                self.adjutant_out(out);
+                continue;
+            }
             match out {
                 Out::Started { proj, agent, thread_id } => {
                     if let Some((_, ag)) = self.agent_mut(&proj, &agent) {
@@ -1374,6 +1482,27 @@ impl Engine {
                     Self::err("no such base")
                 }
             }
+            Cmd::Chat { text } => match self.chat(&text) {
+                Ok(()) => ok,
+                Err(e) => Self::err(&e),
+            },
+            Cmd::ChatHalt => {
+                if self.workers.halt(adjutant::PROJ, adjutant::AGENT) {
+                    self.adj_halted = true;
+                    ok
+                } else {
+                    Self::err("the adjutant is not answering")
+                }
+            }
+            Cmd::ChatClear => {
+                self.workers.halt(adjutant::PROJ, adjutant::AGENT);
+                self.world.chat.clear();
+                self.world.adjutant_thread = None;
+                // a halted turn's exit must not report into the fresh conversation
+                self.adj_answered = true;
+                self.touch();
+                ok
+            }
         }
     }
 
@@ -1467,6 +1596,12 @@ impl Engine {
             "decisions": decisions,
             "captures": captures,
             "events": events,
+            "adjutant": {
+                "busy": self.workers.running(adjutant::PROJ, adjutant::AGENT),
+                "thread_id": self.world.adjutant_thread,
+                "chat": self.world.chat.iter().rev().take(10).rev()
+                    .map(|m| json!({ "ts": m.ts, "from": m.from, "text": m.text })).collect::<Vec<_>>(),
+            },
         })
     }
 }

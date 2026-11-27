@@ -75,6 +75,9 @@ pub struct Snapshot {
     pub codex: Option<Usage>,
     /// the newest notices (bounded tail)
     pub notices: Vec<Notice>,
+    /// the adjutant is working on an answer right now
+    #[serde(default)]
+    pub adjutant_busy: bool,
     pub space_path: String,
     pub archive_path: String,
 }
@@ -149,6 +152,12 @@ pub enum Cmd {
     Fire { i: usize, agent: String },
     /// the commander looked at base i: its delta is consumed
     Visit { i: usize },
+    /// say something to the adjutant (resumes its codex thread)
+    Chat { text: String },
+    /// stop the adjutant's current answer
+    ChatHalt,
+    /// forget the conversation: history and codex thread
+    ChatClear,
     /// save the space now
     Save,
     /// save and exit the daemon
@@ -249,6 +258,10 @@ pub fn params(query: &str) -> HashMap<String, String> {
 ///   /halt?i=0&agent=cx-1            → kill the unit's running codex turn
 ///   /fire?i=0&agent=cx-1            → remove the unit from the garrison
 ///   /visit?i=0                      → the commander looked at base i
+///   /chat?s=..                      → say something to the adjutant (a codex
+///                                     thread that sees the space, read-only)
+///   /chat_halt                      → stop the adjutant's current answer
+///   /chat_clear                     → forget the conversation and its thread
 ///   /save                           → write the space file now
 ///   /shutdown                       → save and stop the daemon
 pub fn parse(path: &str, query: &str) -> Result<Cmd, &'static str> {
@@ -423,6 +436,12 @@ pub fn parse(path: &str, query: &str) -> Result<Cmd, &'static str> {
             _ => Err("missing i/agent"),
         },
         "/visit" => usizep("i").map(|i| Cmd::Visit { i }).ok_or("missing i"),
+        "/chat" => match q.get("s").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            Some(s) => Ok(Cmd::Chat { text: s.to_string() }),
+            None => Err("missing s"),
+        },
+        "/chat_halt" => Ok(Cmd::ChatHalt),
+        "/chat_clear" => Ok(Cmd::ChatClear),
         _ => Err("unknown endpoint"),
     }
 }

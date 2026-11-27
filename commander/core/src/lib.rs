@@ -7,6 +7,8 @@ pub mod proto;
 pub mod store;
 
 #[cfg(feature = "host")]
+pub mod adjutant;
+#[cfg(feature = "host")]
 pub mod codex;
 #[cfg(feature = "host")]
 pub mod engine;

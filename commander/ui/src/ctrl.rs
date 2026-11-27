@@ -4,13 +4,16 @@
 //! answered by the app thread within one frame; everything else is forwarded
 //! to the daemon, so a test script can point at this one port:
 //!
-//!   /key?k=l[&ctrl=1]               → inject a key press (egui key names)
+//!   /key?k=l[&ctrl=1][&shift=1]     → inject a key press (egui key names)
 //!   /text?s=albion                  → inject text into the focused field
 //!   /click?x=..&y=..[&double=1][&world=1]
 //!                                   → synthetic canvas click (screen px, or
 //!                                     world coords with world=1)
 //!   /band?x1=..&y1=..&x2=..&y2=..[&world=1]
 //!                                   → rectangle group-select substructures
+//!   /tts[?on=0|1][&say=..][&voice=af_heart][&hush=1]
+//!                                   → spoken notices: toggle, speak a test
+//!                                     line, switch voice, cut speech off
 //!   /state                          → the daemon's world state plus this
 //!                                     frontend's view (sel, cam, sroom, …)
 //!   /<anything else>                → forwarded to the daemon verbatim
@@ -21,12 +24,13 @@ use std::time::Duration;
 
 pub enum UiCmd {
     /// `ctrl` marks the key as a ctrl/command chord (e.g. ctrl+v = paste)
-    Key { name: String, ctrl: bool },
+    Key { name: String, ctrl: bool, shift: bool },
     Text(String),
     Click { x: f32, y: f32, double: bool, world: bool },
     Band { x1: f32, y1: f32, x2: f32, y2: f32, world: bool },
     /// this frontend's view state as JSON
     View,
+    Tts { on: Option<bool>, say: Option<String>, voice: Option<String>, hush: bool },
 }
 
 pub struct CtrlReq {
@@ -60,7 +64,7 @@ pub fn spawn(addr: String, backend: String) -> Receiver<CtrlReq> {
             let boolp = |k: &str| matches!(q.get(k).map(|s| s.as_str()), Some("1") | Some("true"));
             let json = tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
             let cmd = match path {
-                "/key" => q.get("k").map(|k| UiCmd::Key { name: k.clone(), ctrl: boolp("ctrl") }).ok_or("missing k"),
+                "/key" => q.get("k").map(|k| UiCmd::Key { name: k.clone(), ctrl: boolp("ctrl"), shift: boolp("shift") }).ok_or("missing k"),
                 "/text" => q.get("s").map(|s| UiCmd::Text(s.clone())).ok_or("missing s"),
                 "/click" => match (f32p("x"), f32p("y")) {
                     (Some(x), Some(y)) => Ok(UiCmd::Click { x, y, double: boolp("double"), world: boolp("world") }),
@@ -70,6 +74,12 @@ pub fn spawn(addr: String, backend: String) -> Receiver<CtrlReq> {
                     (Some(x1), Some(y1), Some(x2), Some(y2)) => Ok(UiCmd::Band { x1, y1, x2, y2, world: boolp("world") }),
                     _ => Err("missing x1/y1/x2/y2"),
                 },
+                "/tts" => Ok(UiCmd::Tts {
+                    on: q.get("on").map(|v| v == "1" || v == "true"),
+                    say: q.get("say").cloned(),
+                    voice: q.get("voice").cloned(),
+                    hush: boolp("hush"),
+                }),
                 "/state" => {
                     // the daemon's document with this frontend's view merged in
                     let mut doc = match crate::api::get(&backend, "/state", Duration::from_secs(5)) {

@@ -3,3 +3,7 @@
 
 # Rust build artifacts for Commander.
 /commander/target/
+
+# Local Kokoro TTS environment and model files (commander/tts/setup.sh).
+/commander/tts/.venv/
+/commander/tts/models/

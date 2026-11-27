@@ -9,12 +9,15 @@
 //! When the address is local and no daemon answers, one is started detached
 //! (it outlives this window) with COMMANDER_HTTP set from the address;
 //! COMMANDER_SPACE passes through.
+//! Spoken notices (V toggles them) need a Kokoro server on the daemon's host,
+//! port 8880; see `tts` for COMMANDER_TTS_VOICE and COMMANDER_TTS_PLAYER.
 
 mod api;
 mod app;
 mod connect;
 mod ctrl;
 mod settings;
+mod tts;
 
 fn main() -> eframe::Result {
     // the app usually runs inside a nested weston whose clipboard is isolated

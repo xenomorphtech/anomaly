@@ -52,7 +52,9 @@ impl ConnectApp {
     }
 
     fn attach(&mut self, ctx: &egui::Context, base: String) {
-        settings::save(&settings::Settings { api: base.clone() });
+        let mut saved = settings::load();
+        saved.api = base.clone();
+        settings::save(&saved);
         let ctrl_rx = ctrl::spawn(self.ui_addr.clone(), base.clone());
         let client = api::Client::connect(base);
         self.screen = Screen::Running(CommanderApp::new(ctx, ctrl_rx, client));

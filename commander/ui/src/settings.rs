@@ -1,4 +1,5 @@
-//! The frontend's own small settings file: which daemon it last connected to.
+//! The frontend's own small settings file: which daemon it last connected to,
+//! and whether notices are spoken (see `tts`).
 //!
 //! Lives outside the space (that belongs to the daemon) in the user's config
 //! dir: %APPDATA%\commander\frontend.json on Windows, $XDG_CONFIG_HOME (or
@@ -9,11 +10,27 @@ use std::path::PathBuf;
 
 pub const DEFAULT_API: &str = "http://127.0.0.1:7700";
 
-#[derive(Serialize, Deserialize, Default, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Settings {
     /// daemon base url, e.g. http://192.168.2.7:7700
     #[serde(default)]
     pub api: String,
+    /// read daemon notices aloud through the Kokoro server (on unless muted)
+    #[serde(default = "on")]
+    pub tts: bool,
+    /// Kokoro voice id; empty = tts::DEFAULT_VOICE
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tts_voice: String,
+}
+
+fn on() -> bool {
+    true
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { api: String::new(), tts: true, tts_voice: String::new() }
+    }
 }
 
 fn path() -> Option<PathBuf> {

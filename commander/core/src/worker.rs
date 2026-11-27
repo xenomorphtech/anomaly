@@ -48,6 +48,22 @@ pub enum Out {
     Eof { proj: String, agent: String },
 }
 
+impl Out {
+    /// the base (worker-host key) this output belongs to
+    pub fn proj(&self) -> &str {
+        match self {
+            Out::Started { proj, .. }
+            | Out::Msg { proj, .. }
+            | Out::Cmd { proj, .. }
+            | Out::Files { proj, .. }
+            | Out::Error { proj, .. }
+            | Out::Turn { proj, .. }
+            | Out::Exited { proj, .. }
+            | Out::Eof { proj, .. } => proj,
+        }
+    }
+}
+
 struct Proc {
     child: Child,
     stderr: Arc<Mutex<Vec<String>>>,

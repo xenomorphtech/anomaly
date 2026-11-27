@@ -317,6 +317,24 @@ pub struct Event {
     pub text: String,
 }
 
+/// who said a chat line
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatFrom {
+    Commander,
+    Adjutant,
+    /// the daemon itself: errors, a conversation that had to start over
+    System,
+}
+
+/// one line of the commander's chat with the adjutant
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ChatMsg {
+    pub ts: String,
+    pub from: ChatFrom,
+    pub text: String,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct World {
     pub projects: Vec<Project>,
@@ -324,6 +342,13 @@ pub struct World {
     pub captures: Vec<CaptureNote>,
     pub events: Vec<Event>,
     pub links: Vec<Link>,
+    /// the commander's conversation with the adjutant, oldest first
+    #[serde(default)]
+    pub chat: Vec<ChatMsg>,
+    /// the adjutant's codex thread; each message resumes it (None = next
+    /// message starts a fresh conversation)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adjutant_thread: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -381,6 +406,8 @@ pub fn initial_world() -> World {
         captures: vec![],
         events: vec![],
         links: vec![],
+        chat: vec![],
+        adjutant_thread: None,
     }
 }
 

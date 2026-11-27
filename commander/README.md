@@ -45,6 +45,53 @@ ticking, the space keeps saving. `/shutdown` (or SIGTERM) saves and stops it.
 Two spaces at once: two daemons on two ports, a frontend on each
 (`COMMANDER_API=http://127.0.0.1:7790 COMMANDER_UI_HTTP=127.0.0.1:7791`).
 
+## Adjutant chat
+
+**C** opens the comms link: a room (styled like a structure room) where you
+talk to the *adjutant*, one codex conversation the daemon keeps for the
+commander. Every message carries a fresh situation report (bases, pylons,
+sensor arrays, units and their last reports, recent events), so it can answer
+"what is cx-2 doing?" or "what should we tackle next?". It runs read-only in
+the daemon's directory and can read the bases' repos. Asked to *do* something
+("set vampir to /path", "add a pylon", "dispatch a unit on it"), it answers
+with `ACTION: /endpoint?…` lines that the daemon runs as ordinary commands and
+logs in the transcript (✓ / ✗). Only non-destructive commands are allowed:
+base repo/model/effort (not sandbox), pylons, sensor arrays, structure edits,
+dispatch/continue/tell/halt, captures, decisions. Destroy, demolish, fire,
+wasm modules and shutdown stay with you. **Enter** sends, **esc** closes; **shift+C** is quick capture.
+
+The transcript and the codex thread are kept in the space (all frontends see
+the same conversation). Answers are read aloud when voice is on, and show up
+as a toast when the room is closed. The room has ■ HALT while it answers and
+✕ NEW CONVERSATION (press twice) to forget the thread. Daemon endpoints:
+`/chat?s=..`, `/chat_halt`, `/chat_clear`.
+
+## Voice
+
+The frontend can read daemon notices aloud (unit reports, bases, pylons, …)
+through a local [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M) server.
+Speech is a frontend thing: the voice plays where the window is. The
+frontend looks for Kokoro on the daemon's host (port 8880), so run the
+server next to the daemon, bound to an address the frontends can reach.
+
+```sh
+tts/setup.sh                            # once: venv + kokoro-onnx + model (~340 MB)
+tts/.venv/bin/python tts/kokoro_server.py   # http://127.0.0.1:8880
+KOKORO_HOST=192.168.2.7 tts/.venv/bin/python tts/kokoro_server.py  # on the LAN
+```
+
+Voice is on by default and says "Link online." once the frontend reaches its
+daemon. **V** (or the 🔊 VOICE chip in the top bar) mutes it; the choice is
+saved in `frontend.json`. The server speaks the OpenAI-style
+`POST /v1/audio/speech` API, so Kokoro-FastAPI works in its place.
+
+| var                    | default                 | meaning                                     |
+|------------------------|-------------------------|---------------------------------------------|
+| `COMMANDER_TTS_VOICE`  | `af_heart`              | voice id (`GET /v1/audio/voices` lists them)|
+| `COMMANDER_TTS_PLAYER` | first of pw-play, paplay, aplay, afplay, ffplay | plays a wav given as its last argument |
+
+Control api: `/tts?on=1`, `/tts?say=hello`, `/tts?voice=bm_george`, `/tts?hush=1`.
+
 ## How the halves talk
 
 The daemon publishes a versioned `Snapshot` (world, staleness, module status,

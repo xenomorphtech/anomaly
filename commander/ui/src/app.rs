@@ -6,6 +6,8 @@ use eframe::egui::{
 
 use crate::api::{self, Reply, Req};
 use crate::ctrl::{CtrlReq, UiCmd};
+use crate::settings;
+use crate::tts::Tts;
 use commander_core::model::*;
 use commander_core::proto::{ModStatus, Snapshot, Target, Usage};
 use commander_core::store::Prefs;
@@ -128,6 +130,9 @@ enum Act {
     OpenRecovery(usize),
     CloseRecovery,
     CycleIdle,
+    OpenChat,
+    /// spoken notices on/off (persisted)
+    ToggleVoice,
     OpenCapture,
     CommitCapture(String),
     PlaceBase(Pos2),
@@ -176,6 +181,9 @@ enum ClickZone {
     HaltUnit(usize, String),          // "halt" chip for the unit working a pylon
     RailToggle,                       // show/hide the base enumeration rail
     ExitInterior,
+    CloseChat,
+    ChatHalt,
+    ChatClear,
 }
 
 /// what the card showed the last time the commander walked into a base: the
@@ -289,10 +297,31 @@ pub struct CommanderApp {
     acts: Vec<Act>,
     ctrl: Receiver<CtrlReq>,
     icons_tex: Option<egui::TextureHandle>,
+    /// spoken notices (Kokoro); `tts_on` is persisted in the frontend settings
+    tts: Tts,
+    tts_on: bool,
+    /// the last tts failure already toasted, so a dead server warns once
+    tts_err_shown: Option<String>,
+    /// the adjutant chat room (C opens, esc closes)
+    chat_open: bool,
+    chat_input: String,
+    /// next frame, give the chat input keyboard focus
+    chat_focus: bool,
+    /// the daemon's adjutant is working on an answer
+    chat_busy: bool,
+    /// the last chat line already spoken / toasted (ts, text)
+    chat_last: Option<(String, String)>,
+    /// the clear chip was pressed once at this time (second press clears)
+    chat_clear_arm: Option<f64>,
+    /// top edge of the minimap cluster strip along the bottom (last frame);
+    /// the chat room keeps its input bar above it
+    strip_top: f32,
 }
 
 impl CommanderApp {
     pub fn new(ctx: &egui::Context, ctrl: Receiver<CtrlReq>, api: api::Client) -> Self {
+        let saved = settings::load();
+        let tts = Tts::spawn(saved.tts_voice.clone(), api.base());
         let mut v = egui::Visuals::dark();
         v.panel_fill = PANEL;
         v.window_fill = Color32::from_rgb(0x0f, 0x18, 0x10);
@@ -398,6 +427,16 @@ impl CommanderApp {
             viewport: Rect::from_min_size(Pos2::ZERO, vec2(1150.0, 850.0)),
             clicks: vec![],
             acts: vec![],
+            tts,
+            tts_on: saved.tts,
+            tts_err_shown: None,
+            chat_open: false,
+            chat_input: String::new(),
+            chat_focus: false,
+            chat_busy: false,
+            chat_last: None,
+            chat_clear_arm: None,
+            strip_top: f32::INFINITY,
             ctrl,
             icons_tex,
             prefs: Prefs::default(),
@@ -453,6 +492,25 @@ impl CommanderApp {
     /// shared click routing for real pointer clicks and injected test clicks
     fn canvas_click(&mut self, p: Pos2, double: bool) {
         let hit = self.clicks.iter().rev().find(|(r, _)| r.contains(p)).map(|(_, z)| z.clone());
+        if self.chat_open {
+            match hit {
+                Some(ClickZone::CloseChat) => self.chat_open = false,
+                Some(ClickZone::ChatHalt) => self.api.send(Req::ChatHalt),
+                Some(ClickZone::ChatClear) => {
+                    // forgetting the conversation takes a second press
+                    if self.chat_clear_arm.map_or(false, |t0| self.time - t0 < 4.0) {
+                        self.api.send(Req::ChatClear);
+                        self.chat_clear_arm = None;
+                    } else {
+                        self.chat_clear_arm = Some(self.time);
+                    }
+                }
+                _ => {}
+            }
+            // a click anywhere in the room puts the cursor back in the input
+            self.chat_focus = true;
+            return;
+        }
         if self.sroom.is_some() {
             match hit {
                 Some(ClickZone::SetTask(pi, ti, st)) => self.acts.push(Act::SetPylon(pi, ti, st)),
@@ -525,7 +583,7 @@ impl CommanderApp {
                     self.prefs.show_rail = !self.prefs.show_rail;
                     self.api.send(Req::Cfg { struct_scale: None, show_rail: Some(self.prefs.show_rail) });
                 }
-                Some(ClickZone::ExitInterior) => {}
+                Some(ClickZone::ExitInterior | ClickZone::CloseChat | ClickZone::ChatHalt | ClickZone::ChatClear) => {}
                 None => {
                     self.sel_capture = None;
                     self.link_from = None;
@@ -665,6 +723,52 @@ impl CommanderApp {
         }
     }
 
+    // ---------- voice ----------
+    fn set_voice(&mut self, on: bool) {
+        self.tts_on = on;
+        self.tts_err_shown = None;
+        let mut saved = settings::load();
+        saved.tts = on;
+        saved.tts_voice = self.tts.voice.clone();
+        settings::save(&saved);
+        if on {
+            self.tts.say("Voice online.");
+            self.toast("🔊 VOICE ON", "Notices are read aloud.", &format!("kokoro {} · {} · [v] mutes", self.tts.url, self.tts.voice), true, None);
+        } else {
+            self.tts.hush();
+            self.toast("🔇 VOICE OFF", "Notices stay silent.", "[v] turns the voice back on", true, None);
+        }
+    }
+
+    /// read a daemon notice aloud: reports as "<base>: <report>", everything
+    /// else as its headline and body
+    fn speak_notice(&self, n: &commander_core::proto::Notice, proj: Option<usize>) {
+        let line = if n.report {
+            let base = proj.map(|p| self.world.projects[p].name.as_str()).unwrap_or("");
+            if base.is_empty() { n.body.clone() } else { format!("{}: {}", base, n.body) }
+        } else if n.body.trim().is_empty() {
+            n.head.clone()
+        } else {
+            format!("{}. {}", n.head, n.body)
+        };
+        self.tts.say(&line);
+    }
+
+    /// a failing tts server or player shows up once as a toast, not per line
+    fn voice_watch(&mut self) {
+        if !self.tts_on {
+            return;
+        }
+        let err = self.tts.status().err;
+        if err.is_some() && err != self.tts_err_shown {
+            let e = err.clone().unwrap_or_default();
+            self.toast("🔇 VOICE FAILED", &e, "run tts/kokoro_server.py on the daemon's host, port 8880 · [v] mutes", false, None);
+        }
+        if err.is_some() || self.tts_err_shown.is_some() {
+            self.tts_err_shown = err;
+        }
+    }
+
     // ---------- toasts / pings ----------
     fn toast(&mut self, head: &str, body: &str, sub: &str, ok: bool, proj: Option<usize>) {
         self.toasts.push(Toast {
@@ -734,6 +838,12 @@ impl CommanderApp {
                 self.recovery = Some(pi);
             }
             Act::CloseRecovery => self.recovery = None,
+            Act::ToggleVoice => self.set_voice(!self.tts_on),
+            Act::OpenChat => {
+                self.chat_open = true;
+                self.chat_focus = true;
+                self.chat_clear_arm = None;
+            }
             Act::CycleIdle => {
                 let list = self.idle_agents();
                 if list.is_empty() {
@@ -973,6 +1083,16 @@ impl CommanderApp {
     // ---------- input ----------
     fn keyboard(&mut self, ctx: &egui::Context) {
         let typing = ctx.memory(|m| m.focused().is_some());
+        if self.chat_open {
+            // the chat room owns the keyboard: esc closes it, anything else
+            // belongs to the input (map hotkeys stay off while it is open)
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.chat_open = false;
+            } else if !typing && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(_) | egui::Event::Key { key: Key::Enter, pressed: true, .. }))) {
+                self.chat_focus = true;
+            }
+            return;
+        }
         if typing {
             return;
         }
@@ -1037,8 +1157,15 @@ impl CommanderApp {
                     self.acts.push(Act::Back);
                 }
             }
-            if inp.key_pressed(Key::C) {
-                self.acts.push(Act::OpenCapture);
+            // c talks to the adjutant; shift+c drops a capture note. judged by the
+            // key event's own modifiers, which injected keys carry too
+            for e in &inp.events {
+                if let egui::Event::Key { key: Key::C, pressed: true, repeat: false, modifiers, .. } = e {
+                    if modifiers.command || modifiers.ctrl {
+                        continue;
+                    }
+                    self.acts.push(if modifiers.shift { Act::OpenCapture } else { Act::OpenChat });
+                }
             }
             if inp.key_pressed(Key::Enter) && self.sroom.is_some() {
                 // inside a structure room, enter drops the cursor into its brief
@@ -1058,6 +1185,14 @@ impl CommanderApp {
             }
             if inp.key_pressed(Key::I) {
                 self.acts.push(Act::CycleIdle);
+            }
+            // voice: read notices aloud. ctrl+v stays paste — judged by the key
+            // event's own modifiers, which injected keys carry too
+            let plain_v = inp.events.iter().any(|e| {
+                matches!(e, egui::Event::Key { key: Key::V, pressed: true, repeat: false, modifiers, .. } if !modifiers.command && !modifiers.ctrl)
+            });
+            if plain_v {
+                self.acts.push(Act::ToggleVoice);
             }
             if inp.key_pressed(Key::B) {
                 // arm the build submenu; the hint bar switches to its level
@@ -1111,6 +1246,18 @@ impl CommanderApp {
                 let resp = ui.allocate_rect(rect, Sense::click_and_drag());
                 if self.interior.map_or(false, |ii| ii >= self.world.projects.len()) {
                     self.interior = None;
+                }
+                if self.chat_open {
+                    // the chat room sits over whatever was open; esc returns to it
+                    let painter = ui.painter_at(rect);
+                    let (log, input) = self.draw_chat_room(&painter, rect);
+                    self.chat_panel(ui, log, input);
+                    if resp.clicked() {
+                        if let Some(p) = resp.interact_pointer_pos() {
+                            self.canvas_click(p, false);
+                        }
+                    }
+                    return;
                 }
                 if let Some(room) = self.sroom {
                     // structure space: validate the target still exists, then draw it
@@ -2252,6 +2399,212 @@ impl CommanderApp {
         }
     }
 
+    // ---------- adjutant chat room ----------
+
+    /// the chat room's fixed parts, in the structure-room style: floor, walls,
+    /// header, exit door, chips. returns (transcript rect, input rect) for the
+    /// widgets `chat_panel` mounts over them.
+    fn draw_chat_room(&mut self, p: &Painter, rect: Rect) -> (Rect, Rect) {
+        self.clicks.clear();
+        // the minimap strip along the bottom overlays the canvas: stop above it
+        let mut rect = rect;
+        if self.strip_top.is_finite() && self.strip_top > rect.min.y + 300.0 {
+            rect.max.y = rect.max.y.min(self.strip_top - 4.0);
+        }
+        let t = self.time;
+        let col = if self.chat_busy { CYAN } else { GREEN };
+
+        // floor + faint tile grid
+        p.rect_filled(rect, CornerRadius::ZERO, Color32::from_rgb(0x08, 0x0d, 0x09));
+        let step = 42.0;
+        let mut gx = rect.min.x + step;
+        while gx < rect.max.x {
+            p.line_segment([pos2(gx, rect.min.y), pos2(gx, rect.max.y)], Stroke::new(1.0, Color32::from_rgba_unmultiplied(60, 90, 64, 14)));
+            gx += step;
+        }
+        let mut gy = rect.min.y + step;
+        while gy < rect.max.y {
+            p.line_segment([pos2(rect.min.x, gy), pos2(rect.max.x, gy)], Stroke::new(1.0, Color32::from_rgba_unmultiplied(60, 90, 64, 14)));
+            gy += step;
+        }
+        let inner = rect.shrink(16.0);
+        p.rect_stroke(inner, CornerRadius::same(6), Stroke::new(2.0, a(col, 200)), StrokeKind::Middle);
+        p.rect_stroke(inner.shrink(5.0), CornerRadius::same(5), Stroke::new(1.0, a(col, 55)), StrokeKind::Middle);
+
+        // header: a small radio mast in the icon box, like a structure's icon
+        let ibox = Rect::from_min_size(pos2(inner.min.x + 200.0, inner.min.y + 12.0), vec2(56.0, 62.0));
+        p.rect_filled(ibox, CornerRadius::same(4), Color32::from_rgb(0x0a, 0x10, 0x0b));
+        p.rect_stroke(ibox, CornerRadius::same(4), Stroke::new(1.0, a(col, 160)), StrokeKind::Middle);
+        {
+            let ip = p.with_clip_rect(ibox.shrink(1.0));
+            let foot = pos2(ibox.center().x, ibox.max.y - 8.0);
+            let top = pos2(foot.x, ibox.min.y + 16.0);
+            ip.line_segment([pos2(foot.x - 12.0, foot.y), top], Stroke::new(1.5, a(col, 200)));
+            ip.line_segment([pos2(foot.x + 12.0, foot.y), top], Stroke::new(1.5, a(col, 200)));
+            ip.line_segment([pos2(foot.x - 7.0, foot.y - 14.0), pos2(foot.x + 7.0, foot.y - 14.0)], Stroke::new(1.0, a(col, 150)));
+            ip.circle_filled(top, 2.5, col);
+            // transmission rings: steady when idle, pulsing while answering
+            let speed = if self.chat_busy { 1.6 } else { 0.5 };
+            for k in 0..2 {
+                let ph = ((t * speed + k as f64 * 0.5) % 1.0) as f32;
+                ip.circle_stroke(top, 4.0 + ph * 16.0, Stroke::new(1.0, a(col, ((1.0 - ph) * 170.0) as u8)));
+            }
+        }
+        let head = pos2(ibox.max.x + 14.0, inner.min.y + 18.0);
+        p.text(head, Align2::LEFT_TOP, "ADJUTANT — COMMS LINK", FontId::proportional(20.0), TXT);
+        let sub = match &self.world.adjutant_thread {
+            Some(th) => format!("codex · thread {} · read-only · sees the whole space", th.chars().take(8).collect::<String>()),
+            None => "codex · no conversation yet — say something · read-only · sees the whole space".into(),
+        };
+        p.text(head + vec2(0.0, 28.0), Align2::LEFT_TOP, sub, FontId::monospace(10.0), a(col, 220));
+        let status = if self.chat_busy {
+            let dots = ".".repeat(1 + ((t * 3.0) as usize % 3));
+            format!("● answering{}", dots)
+        } else {
+            "○ standing by".into()
+        };
+        p.text(head + vec2(0.0, 44.0), Align2::LEFT_TOP, status, FontId::monospace(10.0), if self.chat_busy { CYAN } else { DIM });
+
+        // exit door (top-right)
+        let g = p.layout_no_wrap("⤺ CLOSE · esc".into(), FontId::monospace(11.0), TXT);
+        let chip = Rect::from_min_size(pos2(inner.max.x - g.size().x - 34.0, inner.min.y + 14.0), g.size() + vec2(20.0, 12.0));
+        p.rect_filled(chip, CornerRadius::same(3), Color32::from_rgba_unmultiplied(16, 24, 17, 235));
+        p.rect_stroke(chip, CornerRadius::same(3), Stroke::new(1.0, LINE_HI), StrokeKind::Middle);
+        p.galley(chip.min + vec2(10.0, 6.0), g, TXT);
+        self.clicks.push((chip, ClickZone::CloseChat));
+
+        // chips under the door: halt while answering, start a new conversation
+        let armed = self.chat_clear_arm.map_or(false, |t0| t - t0 < 4.0);
+        let mut chips: Vec<(String, Color32, ClickZone)> = vec![];
+        if self.chat_busy {
+            chips.push(("■ HALT".into(), RED, ClickZone::ChatHalt));
+        }
+        if !self.world.chat.is_empty() || self.world.adjutant_thread.is_some() {
+            chips.push((if armed { "✕ CONFIRM — FORGET ALL".into() } else { "✕ NEW CONVERSATION".into() }, if armed { RED } else { AMBER }, ClickZone::ChatClear));
+        }
+        let mut cx = inner.max.x - 18.0;
+        let cy = chip.max.y + 10.0;
+        for (label, c, zone) in chips {
+            let g = p.layout_no_wrap(label, FontId::monospace(10.5), c);
+            let r = Rect::from_min_size(pos2(cx - g.size().x - 20.0, cy), g.size() + vec2(20.0, 10.0));
+            p.rect_filled(r, CornerRadius::same(3), Color32::from_rgba_unmultiplied(16, 24, 17, 235));
+            p.rect_stroke(r, CornerRadius::same(3), Stroke::new(1.0, a(c, 150)), StrokeKind::Middle);
+            p.galley(r.min + vec2(10.0, 5.0), g, c);
+            self.clicks.push((r, zone));
+            cx = r.min.x - 8.0;
+        }
+
+        // transcript panel + input bar
+        let input = Rect::from_min_max(pos2(inner.min.x + 22.0, inner.max.y - 52.0), pos2(inner.max.x - 22.0, inner.max.y - 14.0));
+        let log_top = inner.min.y + 96.0;
+        p.text(pos2(inner.min.x + 22.0, log_top), Align2::LEFT_TOP, "▤ TRANSCRIPT", FontId::monospace(10.0), FAINT);
+        let log = Rect::from_min_max(pos2(inner.min.x + 22.0, log_top + 20.0), pos2(inner.max.x - 22.0, input.min.y - 12.0));
+        p.rect_filled(log, CornerRadius::same(4), Color32::from_rgba_unmultiplied(12, 19, 14, 235));
+        p.rect_stroke(log, CornerRadius::same(4), Stroke::new(1.0, a(col, 90)), StrokeKind::Middle);
+        p.rect_filled(input, CornerRadius::same(4), Color32::from_rgba_unmultiplied(12, 19, 14, 245));
+        p.rect_stroke(input, CornerRadius::same(4), Stroke::new(1.0, a(col, 170)), StrokeKind::Middle);
+        p.text(pos2(input.min.x + 12.0, input.center().y), Align2::LEFT_CENTER, "▸", FontId::monospace(14.0), col);
+        (log, input)
+    }
+
+    /// the live parts of the chat room: the scrolling transcript and the input
+    fn chat_panel(&mut self, ui: &mut egui::Ui, log: Rect, input: Rect) {
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(log.shrink2(vec2(12.0, 10.0))).layout(egui::Layout::top_down(egui::Align::Min)));
+        ScrollArea::vertical().id_salt("chat-log").stick_to_bottom(true).auto_shrink([false, false]).show(&mut child, |ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            if self.world.chat.is_empty() && !self.chat_busy {
+                ui.label(
+                    RichText::new("The adjutant sees every base, pylon, sensor array and unit, and can read the repos. Ask for a status report, what a unit is doing, what to do next…")
+                        .monospace()
+                        .size(11.0)
+                        .color(FAINT),
+                );
+            }
+            for m in &self.world.chat {
+                // a SYSTEM line is either an action the adjutant ran (✓) or trouble
+                let done = m.from == ChatFrom::System && m.text.starts_with('✓');
+                let (who, c) = match m.from {
+                    ChatFrom::Commander => ("COMMANDER", AMBER),
+                    ChatFrom::Adjutant => ("ADJUTANT", GREEN),
+                    ChatFrom::System if done => ("ACTION", CYAN),
+                    ChatFrom::System => ("SYSTEM", RED),
+                };
+                ui.add_space(6.0);
+                ui.label(RichText::new(format!("{}  {}", m.ts, who)).monospace().size(9.5).color(a(c, 200)));
+                let body = match m.from {
+                    ChatFrom::Commander => Color32::from_rgb(0xe6, 0xd6, 0xb0),
+                    ChatFrom::Adjutant => Color32::from_rgb(0xc6, 0xd8, 0xc8),
+                    ChatFrom::System if done => a(CYAN, 210),
+                    ChatFrom::System => a(RED, 200),
+                };
+                ui.add(egui::Label::new(RichText::new(&m.text).monospace().size(12.0).color(body)).wrap());
+            }
+            if self.chat_busy {
+                ui.add_space(6.0);
+                let dots = ".".repeat(1 + ((self.time * 3.0) as usize % 3));
+                ui.label(RichText::new(format!("ADJUTANT  ▸ working{}", dots)).monospace().size(9.5).color(CYAN));
+            }
+        });
+
+        let field = Rect::from_min_max(pos2(input.min.x + 30.0, input.min.y + 6.0), pos2(input.max.x - 10.0, input.max.y - 6.0));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(field).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        let hint = if self.chat_busy { "the adjutant is answering — type ahead, enter sends when it's done · esc closes" } else { "talk to the adjutant — enter sends · esc closes" };
+        let resp = child.add(
+            egui::TextEdit::singleline(&mut self.chat_input)
+                .id_salt("chat-input")
+                .frame(false)
+                .desired_width(f32::INFINITY)
+                .font(FontId::monospace(13.0))
+                .text_color(TXT)
+                .hint_text(RichText::new(hint).monospace().size(12.0).color(FAINT)),
+        );
+        if self.chat_focus {
+            resp.request_focus();
+            self.chat_focus = false;
+        }
+        let (enter, esc) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
+        if esc && (resp.has_focus() || resp.lost_focus()) {
+            // also covers injected key events, which egui's own esc handling never sees
+            self.chat_open = false;
+            return;
+        }
+        if enter && (resp.has_focus() || resp.lost_focus()) {
+            let text = self.chat_input.trim().to_string();
+            if !text.is_empty() && !self.chat_busy {
+                self.api.send(Req::Chat { text });
+                self.chat_input.clear();
+            }
+            // enter takes focus away from a single-line edit: keep typing
+            self.chat_focus = true;
+        }
+    }
+
+    /// new chat lines from the daemon: the adjutant's answers are read aloud,
+    /// and announced with a toast when the chat room is closed
+    fn chat_arrivals(&mut self, first: bool) {
+        let chat = &self.world.chat;
+        let start = match &self.chat_last {
+            // continue after the last line handled; if it scrolled out of the
+            // snapshot's window (or the chat was cleared) only the newest counts
+            Some((ts, text)) => chat.iter().rposition(|m| &m.ts == ts && &m.text == text).map(|i| i + 1).unwrap_or(chat.len().saturating_sub(1)),
+            None => chat.len(),
+        };
+        let fresh: Vec<ChatMsg> = if first { vec![] } else { chat[start.min(chat.len())..].to_vec() };
+        self.chat_last = chat.last().map(|m| (m.ts.clone(), m.text.clone()));
+        for m in fresh {
+            if m.from != ChatFrom::Adjutant {
+                continue;
+            }
+            if self.tts_on {
+                self.tts.say(&m.text);
+            }
+            if !self.chat_open {
+                let body: String = m.text.chars().take(240).collect();
+                self.toast("📡 ADJUTANT", &body, "[c] opens the comms link", true, None);
+            }
+        }
+    }
+
     fn draw_interior(&mut self, p: &Painter, rect: Rect, i: usize) {
         self.clicks.clear();
         let t = self.time;
@@ -2503,6 +2856,27 @@ impl CommanderApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(RichText::new(self.clock()).monospace().size(14.0).color(TXT));
                         ui.add_space(14.0);
+                        // voice toggle: green on, red when the server/player fails
+                        let st = self.tts.status();
+                        let (label, col) = match (self.tts_on, st.err.is_some(), st.speaking) {
+                            (false, _, _) => ("🔇 VOICE", DIM),
+                            (true, true, _) => ("🔊 VOICE ⚠", RED),
+                            (true, false, true) => ("🔊 VOICE ▸", CYAN),
+                            (true, false, false) => ("🔊 VOICE", GREEN),
+                        };
+                        let chip = ui
+                            .add(Button::new(RichText::new(label).monospace().size(10.0).color(col)).fill(Color32::from_rgb(0x10, 0x19, 0x11)))
+                            .on_hover_text(match &st.err {
+                                Some(e) if self.tts_on => format!("[v] voice · {}", e),
+                                _ => format!("[v] read notices aloud · kokoro {} · {}", self.tts.url, self.tts.voice),
+                            });
+                        if chip.clicked() {
+                            self.acts.push(Act::ToggleVoice);
+                        }
+                        if st.speaking {
+                            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+                        }
+                        ui.add_space(10.0);
                         // substructure size ratio (pylons / sensor arrays)
                         ui.spacing_mut().slider_width = 90.0;
                         let resp = ui.add(
@@ -2625,7 +2999,7 @@ impl CommanderApp {
 
     // ---------- minimap + idle button ----------
     fn minimap_cluster(&mut self, ctx: &egui::Context) {
-        Area::new(Id::new("mmcluster"))
+        let strip = Area::new(Id::new("mmcluster"))
             .anchor(Align2::LEFT_BOTTOM, vec2(10.0, -10.0))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -2690,6 +3064,7 @@ impl CommanderApp {
                     }
                 });
             });
+        self.strip_top = strip.response.rect.min.y;
     }
 
     fn draw_minimap(&mut self, p: &Painter, rect: Rect) {
@@ -2791,7 +3166,7 @@ impl CommanderApp {
                             );
                         } else {
                             ui.label(
-                                RichText::new("[1–4] base · [b] build… · click structure selects (ctrl+drag = group) · 2×click = enter · [d][d] demolish · [l] link · [space] alert · [esc] back · [c] capture · [i] idle · drag moves · wheel zoom")
+                                RichText::new("[1–4] base · [b] build… · click structure selects (ctrl+drag = group) · 2×click = enter · [d][d] demolish · [l] link · [space] alert · [esc] back · [c] chat · [shift+c] capture · [i] idle · [v] voice · drag moves · wheel zoom")
                                     .monospace()
                                     .size(10.0)
                                     .color(DIM),
@@ -3620,7 +3995,7 @@ impl CommanderApp {
     // ---------- control api (input injection) ----------
     fn handle_cmd(&mut self, cmd: UiCmd, ctx: &egui::Context) -> String {
         match cmd {
-            UiCmd::Key { name, ctrl } => {
+            UiCmd::Key { name, ctrl, shift } => {
                 // the windowing layer turns ctrl+c / ctrl+x into Copy / Cut events
                 // (and ctrl+v into a Paste that host_paste replaces); mimic that
                 if ctrl && (name.eq_ignore_ascii_case("c") || name.eq_ignore_ascii_case("x")) {
@@ -3643,7 +4018,11 @@ impl CommanderApp {
                                 physical_key: None,
                                 pressed: true,
                                 repeat: false,
-                                modifiers: if ctrl { egui::Modifiers::CTRL | egui::Modifiers::COMMAND } else { Default::default() },
+                                modifiers: {
+                                    let mut m = if ctrl { egui::Modifiers::CTRL | egui::Modifiers::COMMAND } else { Default::default() };
+                                    m.shift = shift;
+                                    m
+                                },
                             });
                         });
                         "{\"ok\":true}".into()
@@ -3683,10 +4062,35 @@ impl CommanderApp {
                 format!("{{\"ok\":true,\"selected\":{}}}", self.sel_structs.len())
             }
             UiCmd::View => self.view_json().to_string(),
+            UiCmd::Tts { on, say, voice, hush } => {
+                if let Some(v) = voice.filter(|v| !v.is_empty()) {
+                    self.tts.set_voice(&v);
+                    let mut saved = settings::load();
+                    saved.tts_voice = v;
+                    settings::save(&saved);
+                }
+                if let Some(on) = on.filter(|&on| on != self.tts_on) {
+                    self.set_voice(on);
+                }
+                if hush {
+                    self.tts.hush();
+                }
+                // an explicit say speaks even while notices are muted (a test line)
+                if let Some(text) = say {
+                    self.tts.say(&text);
+                }
+                self.tts_json().to_string()
+            }
         }
     }
 
     /// this frontend's own state, merged into /state by the control api
+    fn tts_json(&self) -> serde_json::Value {
+        let st = self.tts.status();
+        serde_json::json!({ "on": self.tts_on, "url": self.tts.url, "voice": self.tts.voice,
+            "speaking": st.speaking, "queued": st.queued, "spoken": st.spoken, "err": st.err })
+    }
+
     fn view_json(&self) -> serde_json::Value {
         serde_json::json!({
             "backend": self.api.base(),
@@ -3700,6 +4104,9 @@ impl CommanderApp {
             "build_open": self.build_open,
             "build_menu": self.build_menu,
             "sel_structs": self.sel_structs.len(),
+            "chat_open": self.chat_open,
+            "chat_busy": self.chat_busy,
+            "tts": self.tts_json(),
             "sroom": match self.sroom {
                 Some(SRoom::Pylon(pi, ti)) => serde_json::json!({ "kind": "pylon", "proj": pi, "idx": ti }),
                 Some(SRoom::Question(pi, qi)) => serde_json::json!({ "kind": "question", "proj": pi, "idx": qi }),
@@ -3896,10 +4303,17 @@ impl CommanderApp {
         self.rt = s.rt;
         self.unseen = s.unseen;
         self.running = s.running.into_iter().collect();
+        self.chat_busy = s.adjutant_busy;
         self.codex = s.codex;
         self.space_path = s.space_path;
         self.version = s.version;
         self.synced = true;
+
+        // the daemon link just came up (start, or a restarted daemon re-attached)
+        if first && self.tts_on {
+            self.tts.say("Link online.");
+        }
+        self.chat_arrivals(first);
 
         // notices → toasts / pings (history before this session's first snapshot is not replayed)
         for n in s.notices {
@@ -3915,6 +4329,9 @@ impl CommanderApp {
                 if let Some(p) = proj {
                     self.ping(p);
                 }
+            }
+            if n.loud && self.tts_on {
+                self.speak_notice(&n, proj);
             }
             if n.loud {
                 if n.report {
@@ -4006,6 +4423,14 @@ impl CommanderApp {
                     }
                 }
                 (Req::Link { .. }, Err(e)) => self.toast("⛓ LINK", e, "", false, None),
+                (Req::Chat { text }, Err(e)) => {
+                    // nothing was said: give the words back to the input
+                    if self.chat_input.trim().is_empty() {
+                        self.chat_input = text.clone();
+                    }
+                    self.toast("💬 ADJUTANT", e, "", false, None);
+                }
+                (Req::ChatHalt, Err(_)) => {}
                 (Req::Halt { i, agent }, Err(e)) => self.toast(&format!("■ HALT {}", agent), e, "", false, Some(*i)),
                 (_, Err(e)) => self.toast("⚠ DAEMON REFUSED", e, &req.url(), false, None),
                 _ => {}
@@ -4178,6 +4603,7 @@ impl eframe::App for CommanderApp {
         self.cam.scale += (self.cam.target_scale - self.cam.scale) * k;
 
         self.host_paste(ctx);
+        self.voice_watch();
         self.keyboard(ctx);
         self.topbar(ctx);
         self.codex_meter(ctx);
