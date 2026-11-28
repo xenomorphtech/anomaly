@@ -14,7 +14,7 @@
 use crate::model::*;
 use crate::proto::*;
 use crate::store::{self, Prefs};
-use crate::{adjutant, codex, wasm, worker};
+use crate::{adjutant, codex, llm, wasm, worker};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -50,6 +50,10 @@ pub struct Engine {
     adj_answered: bool,
     /// the commander halted the running turn (the thread stays usable)
     adj_halted: bool,
+    /// what the adjutant runs on (COMMANDER_ADJUTANT, default z.ai glm)
+    adj_backend: llm::Backend,
+    /// the running (or last) adjutant turn went through the api, not codex
+    adj_api: bool,
 }
 
 impl Engine {
@@ -109,6 +113,8 @@ impl Engine {
             quit: false,
             adj_answered: false,
             adj_halted: false,
+            adj_backend: llm::Backend::from_env(),
+            adj_api: false,
         }
     }
 
@@ -179,6 +185,7 @@ impl Engine {
             codex: self.last_codex.clone(),
             notices: self.notices.iter().cloned().collect(),
             adjutant_busy: self.workers.running(adjutant::PROJ, adjutant::AGENT),
+            adjutant_backend: self.adj_backend.label(),
             space_path: self.space_path.clone(),
             archive_path: store::archive_path(&self.space_path),
         }
@@ -887,11 +894,23 @@ impl Engine {
         self.touch();
     }
 
-    /// the commander says something: resume the adjutant's thread (or start one)
+    /// the commander says something: ask the api model with the transcript so
+    /// far, or resume the adjutant's codex thread (or start one)
     fn chat(&mut self, text: &str) -> Result<(), String> {
         if self.workers.running(adjutant::PROJ, adjutant::AGENT) {
             return Err("the adjutant is still answering — wait, or halt it".into());
         }
+        if let llm::Backend::Api { url, model } = self.adj_backend.clone() {
+            let key = llm::api_key()?;
+            let msgs = adjutant::messages(&self.world, &self.clock(), text);
+            self.workers.start_api(adjutant::PROJ, adjutant::AGENT, url, model, key, msgs)?;
+            self.adj_api = true;
+            self.adj_answered = false;
+            self.adj_halted = false;
+            self.chat_line(ChatFrom::Commander, text);
+            return Ok(());
+        }
+        self.adj_api = false;
         let cwd = std::env::current_dir().map_err(|e| format!("daemon cwd: {}", e))?.display().to_string();
         let resume = self.world.adjutant_thread.clone();
         let job = worker::Job {
@@ -958,6 +977,9 @@ impl Engine {
                     // answered (or the conversation was cleared): nothing to add
                 } else if self.adj_halted {
                     self.chat_line(ChatFrom::System, "halted by commander");
+                } else if self.adj_api {
+                    // the api error is already in the chat; history lives in the
+                    // transcript, so the conversation carries on
                 } else {
                     // no answer and no clean finish: halted, or the thread could not be
                     // resumed. the next message starts a fresh conversation.
@@ -1598,6 +1620,7 @@ impl Engine {
             "events": events,
             "adjutant": {
                 "busy": self.workers.running(adjutant::PROJ, adjutant::AGENT),
+                "backend": self.adj_backend.label(),
                 "thread_id": self.world.adjutant_thread,
                 "chat": self.world.chat.iter().rev().take(10).rev()
                     .map(|m| json!({ "ts": m.ts, "from": m.from, "text": m.text })).collect::<Vec<_>>(),

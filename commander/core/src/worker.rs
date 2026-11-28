@@ -65,8 +65,20 @@ impl Out {
 }
 
 struct Proc {
-    child: Child,
+    /// a codex process (None for an api turn)
+    child: Option<Child>,
     stderr: Arc<Mutex<Vec<String>>>,
+    /// an api turn's thread (None for codex)
+    gate: Option<Arc<Mutex<Gate>>>,
+}
+
+/// an api turn's state, shared by its thread and `halt`: whoever moves it off
+/// `Running` first sends the turn's events and its single Eof
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Gate {
+    Running,
+    Done,
+    Cancelled,
 }
 
 pub struct Host {
@@ -179,7 +191,38 @@ impl Host {
                 let _ = tx.send(Out::Eof { proj, agent });
             });
         }
-        self.procs.insert(key, Proc { child, stderr: stderr_tail });
+        self.procs.insert(key, Proc { child: Some(child), stderr: stderr_tail, gate: None });
+        Ok(())
+    }
+
+    /// launch one api turn (the adjutant on a chat-completions model): the reply
+    /// comes back as Msg + Turn (or Error), then Eof, like a codex turn
+    pub fn start_api(&mut self, proj: &str, agent: &str, url: String, model: String, key: String, messages: Vec<(&'static str, String)>) -> Result<(), String> {
+        let key_ = (proj.to_string(), agent.to_string());
+        if self.procs.contains_key(&key_) {
+            return Err("unit is already working".into());
+        }
+        let gate = Arc::new(Mutex::new(Gate::Running));
+        let g = gate.clone();
+        let tx = self.tx.clone();
+        let (proj, agent) = key_.clone();
+        std::thread::spawn(move || {
+            let res = crate::llm::complete(&url, &model, &key, &messages);
+            let mut st = g.lock().unwrap();
+            if *st == Gate::Cancelled {
+                return; // halted: halt() already sent the Eof
+            }
+            *st = Gate::Done;
+            let (p, a) = (proj.clone(), agent.clone());
+            let _ = match res {
+                Ok(r) => tx
+                    .send(Out::Msg { proj: p.clone(), agent: a.clone(), text: r.text })
+                    .and_then(|_| tx.send(Out::Turn { proj: p, agent: a, input_tokens: r.input_tokens, output_tokens: r.output_tokens })),
+                Err(e) => tx.send(Out::Error { proj: p, agent: a, text: e }),
+            };
+            let _ = tx.send(Out::Eof { proj, agent });
+        });
+        self.procs.insert(key_, Proc { child: None, stderr: Arc::new(Mutex::new(vec![])), gate: Some(gate) });
         Ok(())
     }
 
@@ -187,8 +230,18 @@ impl Host {
     /// lingers); the reader's Eof then produces Exited as usual
     pub fn halt(&mut self, proj: &str, agent: &str) -> bool {
         match self.procs.get(&(proj.to_string(), agent.to_string())) {
-            Some(p) => {
-                let pgid = p.child.id() as i32;
+            Some(Proc { gate: Some(g), .. }) => {
+                // an api call can't be interrupted: drop its answer and end the turn now
+                let mut st = g.lock().unwrap();
+                if *st == Gate::Running {
+                    *st = Gate::Cancelled;
+                    let _ = self.tx.send(Out::Eof { proj: proj.to_string(), agent: agent.to_string() });
+                }
+                true
+            }
+            Some(Proc { child: None, .. }) => false,
+            Some(Proc { child: Some(child), .. }) => {
+                let pgid = child.id() as i32;
                 unsafe {
                     libc::kill(-pgid, libc::SIGTERM);
                 }
@@ -216,7 +269,7 @@ impl Host {
                     let key = (proj.clone(), agent.clone());
                     let (code, tail) = match self.procs.remove(&key) {
                         Some(mut p) => {
-                            let code = p.child.wait().ok().and_then(|s| s.code());
+                            let code = p.child.as_mut().and_then(|c| c.wait().ok()).and_then(|s| s.code());
                             let tail = p.stderr.lock().unwrap().join("\n");
                             (code, tail)
                         }

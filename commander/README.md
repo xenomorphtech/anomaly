@@ -34,6 +34,10 @@ Env:
 | `COMMANDER_SPACE`    | daemon   | `space.jsonl`           | the space file (relative to the cwd)     |
 | `COMMANDER_HTTP`     | daemon   | `127.0.0.1:7700`        | daemon listen address                    |
 | `COMMANDER_CODEX`    | daemon   | `codex`                 | codex binary for units                   |
+| `COMMANDER_ADJUTANT` | daemon   | `zai`                   | adjutant backend: `zai` or `codex`       |
+| `COMMANDER_ADJUTANT_MODEL` | daemon | `glm-5.4`         | adjutant model (api backend)             |
+| `COMMANDER_ADJUTANT_URL`   | daemon | `https://api.z.ai/api/coding/paas/v4` | OpenAI-style chat endpoint |
+| `ZAI_API_KEY`        | daemon   | `~/.config/commander/zai_api_key` | api key (else read from that file, per message) |
 | `COMMANDER_API`      | frontend | `http://127.0.0.1:7700` | daemon to attach to                      |
 | `COMMANDER_UI_HTTP`  | frontend | `127.0.0.1:7701`        | this frontend's control api              |
 | `COMMANDER_SPAWN`    | frontend | `1`                     | `0`: never start a daemon                |
@@ -48,11 +52,15 @@ Two spaces at once: two daemons on two ports, a frontend on each
 ## Adjutant chat
 
 **C** opens the comms link: a room (styled like a structure room) where you
-talk to the *adjutant*, one codex conversation the daemon keeps for the
-commander. Every message carries a fresh situation report (bases, pylons,
+talk to the *adjutant*, one conversation the daemon keeps for the
+commander. It runs on z.ai's `glm-5.4` by default, called directly on the
+chat-completions endpoint (codex can't drive z.ai: it dropped the chat wire
+api and z.ai has no `/responses`); `COMMANDER_ADJUTANT=codex` puts it back on
+a codex thread. Every message carries a fresh situation report (bases, pylons,
 sensor arrays, units and their last reports, recent events), so it can answer
-"what is cx-2 doing?" or "what should we tackle next?". It runs read-only in
-the daemon's directory and can read the bases' repos. Asked to *do* something
+"what is cx-2 doing?" or "what should we tackle next?". On codex it runs
+read-only in the daemon's directory and can read the bases' repos; on glm it
+knows only the report and the conversation (send a unit for anything deeper). Asked to *do* something
 ("set vampir to /path", "add a pylon", "dispatch a unit on it"), it answers
 with `ACTION: /endpoint?…` lines that the daemon runs as ordinary commands and
 logs in the transcript (✓ / ✗). Only non-destructive commands are allowed:
@@ -60,8 +68,9 @@ base repo/model/effort (not sandbox), pylons, sensor arrays, structure edits,
 dispatch/continue/tell/halt, captures, decisions. Destroy, demolish, fire,
 wasm modules and shutdown stay with you. **Enter** sends, **esc** closes; **shift+C** is quick capture.
 
-The transcript and the codex thread are kept in the space (all frontends see
-the same conversation). Answers are read aloud when voice is on, and show up
+The transcript (and, on codex, the thread) is kept in the space (all frontends
+see the same conversation); on glm the last 40 transcript lines are replayed
+as the conversation, so it survives a daemon restart. Answers are read aloud when voice is on, and show up
 as a toast when the room is closed. The room has ■ HALT while it answers and
 ✕ NEW CONVERSATION (press twice) to forget the thread. Daemon endpoints:
 `/chat?s=..`, `/chat_halt`, `/chat_clear`.

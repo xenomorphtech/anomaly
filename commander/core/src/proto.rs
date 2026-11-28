@@ -78,6 +78,9 @@ pub struct Snapshot {
     /// the adjutant is working on an answer right now
     #[serde(default)]
     pub adjutant_busy: bool,
+    /// what the adjutant runs on ("z.ai glm-5.4", "codex")
+    #[serde(default)]
+    pub adjutant_backend: String,
     pub space_path: String,
     pub archive_path: String,
 }
@@ -258,8 +261,8 @@ pub fn params(query: &str) -> HashMap<String, String> {
 ///   /halt?i=0&agent=cx-1            → kill the unit's running codex turn
 ///   /fire?i=0&agent=cx-1            → remove the unit from the garrison
 ///   /visit?i=0                      → the commander looked at base i
-///   /chat?s=..                      → say something to the adjutant (a codex
-///                                     thread that sees the space, read-only)
+///   /chat?s=..                      → say something to the adjutant (z.ai glm by
+///                                     default, or a codex thread; sees the space)
 ///   /chat_halt                      → stop the adjutant's current answer
 ///   /chat_clear                     → forget the conversation and its thread
 ///   /save                           → write the space file now

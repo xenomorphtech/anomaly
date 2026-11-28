@@ -309,6 +309,8 @@ pub struct CommanderApp {
     chat_focus: bool,
     /// the daemon's adjutant is working on an answer
     chat_busy: bool,
+    /// what the daemon's adjutant runs on ("z.ai glm-5.4", "codex")
+    chat_backend: String,
     /// the last chat line already spoken / toasted (ts, text)
     chat_last: Option<(String, String)>,
     /// the clear chip was pressed once at this time (second press clears)
@@ -434,6 +436,7 @@ impl CommanderApp {
             chat_input: String::new(),
             chat_focus: false,
             chat_busy: false,
+            chat_backend: String::new(),
             chat_last: None,
             chat_clear_arm: None,
             strip_top: f32::INFINITY,
@@ -2452,9 +2455,11 @@ impl CommanderApp {
         }
         let head = pos2(ibox.max.x + 14.0, inner.min.y + 18.0);
         p.text(head, Align2::LEFT_TOP, "ADJUTANT — COMMS LINK", FontId::proportional(20.0), TXT);
-        let sub = match &self.world.adjutant_thread {
-            Some(th) => format!("codex · thread {} · read-only · sees the whole space", th.chars().take(8).collect::<String>()),
-            None => "codex · no conversation yet — say something · read-only · sees the whole space".into(),
+        let codex = self.chat_backend.is_empty() || self.chat_backend == "codex";
+        let sub = match (&self.world.adjutant_thread, codex) {
+            (Some(th), true) => format!("codex · thread {} · read-only · sees the whole space", th.chars().take(8).collect::<String>()),
+            (None, true) => "codex · no conversation yet — say something · read-only · sees the whole space".into(),
+            (_, false) => format!("{} · {} · sees the whole space", self.chat_backend, if self.world.chat.is_empty() { "no conversation yet — say something" } else { "remembers this transcript" }),
         };
         p.text(head + vec2(0.0, 28.0), Align2::LEFT_TOP, sub, FontId::monospace(10.0), a(col, 220));
         let status = if self.chat_busy {
@@ -2509,12 +2514,13 @@ impl CommanderApp {
 
     /// the live parts of the chat room: the scrolling transcript and the input
     fn chat_panel(&mut self, ui: &mut egui::Ui, log: Rect, input: Rect) {
+        let codex = self.chat_backend.is_empty() || self.chat_backend == "codex";
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(log.shrink2(vec2(12.0, 10.0))).layout(egui::Layout::top_down(egui::Align::Min)));
         ScrollArea::vertical().id_salt("chat-log").stick_to_bottom(true).auto_shrink([false, false]).show(&mut child, |ui| {
             ui.spacing_mut().item_spacing.y = 3.0;
             if self.world.chat.is_empty() && !self.chat_busy {
                 ui.label(
-                    RichText::new("The adjutant sees every base, pylon, sensor array and unit, and can read the repos. Ask for a status report, what a unit is doing, what to do next…")
+                    RichText::new(if codex { "The adjutant sees every base, pylon, sensor array and unit, and can read the repos. Ask for a status report, what a unit is doing, what to do next…" } else { "The adjutant sees every base, pylon, sensor array and unit. Ask for a status report, what a unit is doing, what to do next…" })
                         .monospace()
                         .size(11.0)
                         .color(FAINT),
@@ -4304,6 +4310,7 @@ impl CommanderApp {
         self.unseen = s.unseen;
         self.running = s.running.into_iter().collect();
         self.chat_busy = s.adjutant_busy;
+        self.chat_backend = s.adjutant_backend;
         self.codex = s.codex;
         self.space_path = s.space_path;
         self.version = s.version;

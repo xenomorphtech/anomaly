@@ -13,6 +13,8 @@ pub mod codex;
 #[cfg(feature = "host")]
 pub mod engine;
 #[cfg(feature = "host")]
+pub mod llm;
+#[cfg(feature = "host")]
 pub mod wasm;
 #[cfg(feature = "host")]
 pub mod worker;
